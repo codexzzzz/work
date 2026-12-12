@@ -5,6 +5,7 @@ import os
 import re
 import struct
 from typing import Any, Optional, Tuple, Union
+from nacl.signing import SigningKey
 from tonutils.client import ToncenterClient
 from tonutils.wallet import WalletV4R2, WalletV5R1
 from config import settings
@@ -19,7 +20,11 @@ def _clean_mnemonic_words(raw_phrase: str) -> list[str]:
     return [w.strip() for w in cleaned.split() if w.strip().isalpha()]
 
 
-def _bip39_to_ton_private_key(words: list[str]) -> bytes:
+def _bip39_to_nacl_secret_key(words: list[str]) -> bytes:
+    """
+    Вычисляет 32-байтовый seed по стандарту Trust Wallet (BIP-39 -> SLIP-0010 m/44'/607'/0')
+    и преобразует его в 64-байтовый секретный ключ Ed25519 (seed + pubkey) для tonutils/PyNaCl.
+    """
     mnemonic = " ".join(words).encode("utf-8")
     seed = hashlib.pbkdf2_hmac("sha512", mnemonic, b"mnemonic", 2048)
 
@@ -31,14 +36,17 @@ def _bip39_to_ton_private_key(words: list[str]) -> bytes:
         I = hmac.new(chain_code, data, hashlib.sha512).digest()
         key, chain_code = I[:32], I[32:]
 
-    return key
+    signing_key = SigningKey(key)
+    # PyNaCl _signing_key содержит ровно 64 байта (32 байта private seed + 32 байта public key)
+    return bytes(signing_key._signing_key)
 
 
-def _build_wallet(wallet_cls, client, priv_key: bytes):
+def _build_wallet(wallet_cls, client, secret_key_64: bytes):
+    """Создаёт экземпляр кошелька из 64-байтового секретного ключа."""
     try:
-        res = wallet_cls.from_private_key(client, priv_key)
-    except TypeError:
-        res = wallet_cls.from_private_key(client, priv_key.hex())
+        res = wallet_cls.from_private_key(client, secret_key_64)
+    except Exception:
+        res = wallet_cls.from_private_key(client, secret_key_64.hex())
     return res[0] if isinstance(res, tuple) else res
 
 
@@ -54,9 +62,9 @@ class WalletManager:
         self._version_label: str = "V4R2"
 
     def _derive_wallets(self, words: list[str]) -> tuple[WalletV4R2, WalletV5R1]:
-        priv_key = _bip39_to_ton_private_key(words)
-        w_v4 = _build_wallet(WalletV4R2, self._client, priv_key)
-        w_w5 = _build_wallet(WalletV5R1, self._client, priv_key)
+        secret_key_64 = _bip39_to_nacl_secret_key(words)
+        w_v4 = _build_wallet(WalletV4R2, self._client, secret_key_64)
+        w_w5 = _build_wallet(WalletV5R1, self._client, secret_key_64)
         return w_v4, w_w5
 
     async def _probe_chain(self, wallet_obj) -> Tuple[bool, float]:
@@ -86,13 +94,12 @@ class WalletManager:
         return ok_v4, bal_v4
 
     async def create_new_wallet(self, actor: str) -> dict:
-        """Создаёт новый реальный кошелёк TON V4R2 в боте, шифрует сид-фразу и сохраняет в БД."""
+        """Создаёт новый реальный кошелёк TON в боте, шифрует сид-фразу и сохраняет в БД."""
         wallet_obj, _, _, mnemonic_list = WalletV4R2.create(self._client)
         words = _clean_mnemonic_words(" ".join(mnemonic_list))
         if len(words) not in (12, 24):
             raise RuntimeError("Сбой генерации криптографической сид-фразы.")
 
-        # Перепривязываем через наш единый BIP-39/SLIP-0010 пайплайн, чтобы импорт и генерация совпадали 1-в-1
         ok_chain, bal = await self._select_active_wallet(words)
         encrypted = self._crypto.encrypt(" ".join(words))
         await db.set_secret("ton_wallet_seed", encrypted, actor)
@@ -153,7 +160,6 @@ class WalletManager:
         if len(words) not in (12, 24):
             raise RuntimeError("Повреждённые данные сид-фразы в базе.")
 
-        # Контрольная проверка: пересчитываем адрес из расшифрованной фразы
         ok_chain, bal = await self._select_active_wallet(words)
         return {
             "mnemonic": " ".join(words),
