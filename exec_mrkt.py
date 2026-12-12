@@ -1,4 +1,5 @@
 import logging
+import time
 import aiohttp
 from config import settings
 from exec_base import ExecutionResult, MarketAdapter
@@ -10,13 +11,43 @@ logger = logging.getLogger(__name__)
 class MrktAdapter(MarketAdapter):
     market_name = "mrkt"
 
-    async def _request(self, method: str, path: str, json_body: dict = None, retry_auth: bool = True) -> dict:
+    def __init__(self):
+        self._bearer_token: str = ""
+        self._token_exp: float = 0.0
+
+    async def _get_token(self, force_refresh: bool = False) -> str:
+        now = time.time()
+        if not force_refresh and self._bearer_token and now < self._token_exp:
+            return self._bearer_token
+
         init_data = await tma_auth.get_init_data(
             bot_username=settings.MRKT_BOT_USERNAME,
             app_url="https://tgmrkt.io",
+            force_refresh=force_refresh,
         )
+        url = f"{settings.MRKT_API_BASE}/auth"
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                url,
+                json={"data": init_data},
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                timeout=10,
+            ) as resp:
+                if resp.status >= 400:
+                    text = await resp.text()
+                    raise RuntimeError(f"MRKT auth {resp.status}: {text[:200]}")
+                data = await resp.json()
+                token = data.get("token")
+                if not token:
+                    raise RuntimeError(f"MRKT auth не вернул token: {data}")
+                self._bearer_token = token
+                self._token_exp = now + 3600
+                return token
+
+    async def _request(self, method: str, path: str, json_body: dict = None, retry_auth: bool = True) -> dict:
+        token = await self._get_token(force_refresh=False)
         headers = {
-            "Authorization": f"tma {init_data}",
+            "Authorization": token,
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
@@ -24,33 +55,47 @@ class MrktAdapter(MarketAdapter):
         async with aiohttp.ClientSession() as session:
             async with session.request(method, url, json=json_body, headers=headers, timeout=10) as resp:
                 if resp.status == 401 and retry_auth:
-                    await tma_auth.get_init_data(
-                        bot_username=settings.MRKT_BOT_USERNAME,
-                        app_url="https://tgmrkt.io",
-                        force_refresh=True,
-                    )
+                    await self._get_token(force_refresh=True)
                     return await self._request(method, path, json_body, retry_auth=False)
-                data = await resp.json()
                 if resp.status >= 400:
-                    raise RuntimeError(f"MRKT API {resp.status}: {data}")
-                return data
+                    text = await resp.text()
+                    raise RuntimeError(f"MRKT API {resp.status} ({path}): {text[:200]}")
+                return await resp.json()
 
     async def buy(self, gift_ref: str, max_price_ton: float, meta: dict) -> ExecutionResult:
         try:
             lot_id = meta.get("market_lot_id") or gift_ref
-            info = await self._request("GET", f"/gifts/{lot_id}")
-            actual_price = float(info.get("price", max_price_ton))
-            if actual_price > max_price_ton:
-                return ExecutionResult(
-                    False,
-                    error=f"Проскальзывание на MRKT: {actual_price} > {max_price_ton} TON",
-                )
+            # Проверяем актуальную цену через /gifts/saling
+            search_payload = {
+                "collectionNames": [],
+                "modelNames": [],
+                "backdropNames": [],
+                "symbolNames": [],
+                "ordering": "Price",
+                "lowToHigh": True,
+                "maxPrice": int(max_price_ton * 1e9),
+                "minPrice": None,
+                "mintable": None,
+                "number": None,
+                "count": 20,
+                "cursor": "",
+                "query": str(lot_id),
+                "promotedFirst": False,
+            }
+            saling = await self._request("POST", "/gifts/saling", search_payload)
+            gifts = saling.get("gifts") or []
+            target = next((g for g in gifts if str(g.get("id")) == str(lot_id) or str(g.get("giftId")) == str(lot_id)), None)
+            if target:
+                raw_price = float(target.get("salePrice") or target.get("price") or 0)
+                actual_price = raw_price / 1e9 if raw_price > 10000 else raw_price
+                if actual_price > max_price_ton:
+                    return ExecutionResult(False, error=f"Проскальзывание MRKT: {actual_price} > {max_price_ton} TON")
 
-            res = await self._request("POST", "/gifts/buy", {"id": lot_id, "price": actual_price})
+            res = await self._request("POST", "/gifts/buy", {"giftIds": [lot_id]})
             return ExecutionResult(
                 True,
                 tx_hash=str(res.get("tx_id") or res.get("id") or "mrkt_offchain_ok"),
-                actual_price=actual_price,
+                actual_price=max_price_ton,
             )
         except Exception as e:
             logger.error(f"MRKT buy error ({gift_ref}): {e}")
@@ -59,7 +104,8 @@ class MrktAdapter(MarketAdapter):
     async def list_for_sale(self, gift_ref: str, price_ton: float, meta: dict) -> ExecutionResult:
         try:
             lot_id = meta.get("market_lot_id") or gift_ref
-            res = await self._request("POST", "/gifts/sell", {"id": lot_id, "price": price_ton})
+            price_nano = int(round(price_ton * 1e9))
+            res = await self._request("POST", "/gifts/sale", {"giftIds": [lot_id], "price": price_nano})
             return ExecutionResult(True, tx_hash=str(res.get("id") or "listed"))
         except Exception as e:
             logger.error(f"MRKT list error ({gift_ref}): {e}")
@@ -68,14 +114,29 @@ class MrktAdapter(MarketAdapter):
     async def cancel_listing(self, gift_ref: str, meta: dict) -> ExecutionResult:
         try:
             lot_id = meta.get("market_lot_id") or gift_ref
-            await self._request("POST", "/gifts/cancel", {"id": lot_id})
+            await self._request("POST", "/gifts/unsale", {"giftIds": [lot_id]})
             return ExecutionResult(True)
         except Exception as e:
             return ExecutionResult(False, error=str(e))
 
     async def get_status(self) -> dict:
         try:
-            me = await self._request("GET", "/user/balance")
-            return {"market": self.market_name, "connected": True, "balance": me.get("balance")}
+            await self._get_token()
+            data = await self._request(
+                "POST",
+                "/gifts/saling",
+                {
+                    "collectionNames": [],
+                    "modelNames": [],
+                    "backdropNames": [],
+                    "symbolNames": [],
+                    "ordering": "Price",
+                    "lowToHigh": True,
+                    "count": 1,
+                    "cursor": "",
+                },
+            )
+            count = len(data.get("gifts") or [])
+            return {"market": self.market_name, "connected": True, "balance": f"OK (API активен, лотов: {count})"}
         except Exception as e:
             return {"market": self.market_name, "connected": False, "error": str(e)}
