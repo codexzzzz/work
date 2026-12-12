@@ -30,27 +30,30 @@ class PortalsAdapter(MarketAdapter):
                         force_refresh=True,
                     )
                     return await self._request(method, path, json_body, retry_auth=False)
-                data = await resp.json()
                 if resp.status >= 400:
-                    raise RuntimeError(f"Portals API {resp.status}: {data}")
-                return data
+                    text = await resp.text()
+                    raise RuntimeError(f"Portals API {resp.status} ({path}): {text[:200]}")
+                return await resp.json()
 
     async def buy(self, gift_ref: str, max_price_ton: float, meta: dict) -> ExecutionResult:
         try:
             lot_id = meta.get("market_lot_id") or gift_ref
-            info = await self._request("GET", f"/nfts/{lot_id}")
-            actual_price = float(info.get("price", max_price_ton))
-            if actual_price > max_price_ton:
-                return ExecutionResult(
-                    False,
-                    error=f"Проскальзывание на Portals: {actual_price} > {max_price_ton} TON",
-                )
+            search = await self._request("GET", f"/nfts/search?search={lot_id}&limit=5")
+            items = search.get("results") or search.get("nfts") or []
+            target = next((x for x in items if str(x.get("id")) == str(lot_id)), None)
+            if target:
+                actual_price = float(target.get("price", max_price_ton))
+                if actual_price > max_price_ton:
+                    return ExecutionResult(
+                        False,
+                        error=f"Проскальзывание на Portals: {actual_price} > {max_price_ton} TON",
+                    )
 
-            res = await self._request("POST", "/nfts/buy", {"nft_ids": [lot_id], "max_price": max_price_ton})
+            res = await self._request("POST", "/nfts/buy", {"nft_ids": [lot_id]})
             return ExecutionResult(
                 True,
                 tx_hash=str(res.get("tx_id") or res.get("id") or "portals_offchain_ok"),
-                actual_price=actual_price,
+                actual_price=max_price_ton,
             )
         except Exception as e:
             logger.error(f"Portals buy error ({gift_ref}): {e}")
@@ -75,7 +78,8 @@ class PortalsAdapter(MarketAdapter):
 
     async def get_status(self) -> dict:
         try:
-            profile = await self._request("GET", "/users/me")
-            return {"market": self.market_name, "connected": True, "balance": profile.get("balance")}
+            data = await self._request("GET", "/collections?limit=1")
+            cols = len(data.get("collections") or [])
+            return {"market": self.market_name, "connected": True, "balance": f"OK (API активен, колл.: {cols})"}
         except Exception as e:
             return {"market": self.market_name, "connected": False, "error": str(e)}
