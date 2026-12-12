@@ -17,17 +17,24 @@ def _bip39_to_ton_private_key(words: list[str]) -> bytes:
     mnemonic = " ".join(words).encode("utf-8")
     seed = hashlib.pbkdf2_hmac("sha512", mnemonic, b"mnemonic", 2048)
 
-    # SLIP-0010 master key generation for ed25519
     I = hmac.new(b"ed25519 seed", seed, hashlib.sha512).digest()
     key, chain_code = I[:32], I[32:]
 
-    # Hardened path: m/44'/607'/0'
     for index in (44, 607, 0):
         data = b"\x00" + key + struct.pack(">I", index | 0x80000000)
         I = hmac.new(chain_code, data, hashlib.sha512).digest()
         key, chain_code = I[:32], I[32:]
 
     return key
+
+
+def _build_wallet(wallet_cls, client, priv_key: bytes):
+    """Создаёт экземпляр кошелька из 32-байтового приватного ключа независимо от версии tonutils."""
+    try:
+        res = wallet_cls.from_private_key(client, priv_key)
+    except TypeError:
+        res = wallet_cls.from_private_key(client, priv_key.hex())
+    return res[0] if isinstance(res, tuple) else res
 
 
 class WalletManager:
@@ -43,8 +50,8 @@ class WalletManager:
 
     def _derive_wallets(self, words: list[str]) -> tuple[WalletV4R2, WalletV5R1]:
         priv_key = _bip39_to_ton_private_key(words)
-        w_v4 = WalletV4R2.from_private_key(self._client, priv_key)
-        w_w5 = WalletV5R1.from_private_key(self._client, priv_key)
+        w_v4 = _build_wallet(WalletV4R2, self._client, priv_key)
+        w_w5 = _build_wallet(WalletV5R1, self._client, priv_key)
         return w_v4, w_w5
 
     async def _select_active_wallet(self, words: list[str]) -> None:
