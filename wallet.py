@@ -1,6 +1,6 @@
 import logging
 from typing import Any, Optional
-from tonutils.client import ToncenterV2Client
+from tonutils.client import ToncenterClient
 from tonutils.wallet import WalletV4R2
 from config import settings
 from db import db
@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 class WalletManager:
     def __init__(self):
         self._crypto = VaultCrypto(settings.WALLET_MASTER_PASSWORD)
-        self._client = ToncenterV2Client(
+        self._client = ToncenterClient(
             api_key=settings.TONCENTER_API_KEY or None,
             is_testnet=settings.IS_TESTNET,
         )
@@ -62,7 +62,7 @@ class WalletManager:
             if not await self.load_from_db():
                 return 0.0
         try:
-            balance_nano = await self._wallet.balance()
+            balance_nano = await self._wallet.get_balance()
             return round(balance_nano / 1e9, 4)
         except Exception as e:
             logger.error(f"Ошибка получения баланса TON: {e}")
