@@ -30,6 +30,7 @@ pending_tg_logins = {}
 
 class DevStates(StatesGroup):
     waiting_seed = State()
+    waiting_reveal_password = State()
     waiting_phone = State()
     waiting_code = State()
     waiting_2fa = State()
@@ -92,7 +93,11 @@ async def main_menu_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📜 Последние сделки", callback_data="menu:trades"),
             ],
             [
-                InlineKeyboardButton(text="🔐 Настроить кошелёк", callback_data="setup:wallet"),
+                InlineKeyboardButton(text="🆕 Создать кошелёк", callback_data="wallet:create"),
+                InlineKeyboardButton(text="🔐 Импорт сид-фразы", callback_data="setup:wallet"),
+            ],
+            [
+                InlineKeyboardButton(text="🔑 Сид-фраза (по паролю)", callback_data="wallet:reveal"),
                 InlineKeyboardButton(text="📱 Подключить аккаунт TMA", callback_data="setup:tma"),
             ],
             [
@@ -150,6 +155,74 @@ async def cb_balances(callback: CallbackQuery):
     await callback.message.answer(text, parse_mode="HTML")
 
 
+@router.callback_query(F.data == "wallet:create")
+async def cb_create_wallet(callback: CallbackQuery):
+    if not is_whitelisted(callback.from_user.id):
+        return
+    await callback.answer("Генерирую и проверяю новый кошелёк в сети TON...")
+    try:
+        res = await wallet_manager.create_new_wallet(actor=f"tg:{callback.from_user.id}")
+        chain_badge = "🟢 Подтверждён в сети TON" if res["chain_verified"] else "🟡 Валиден (ожидает первого пополнения)"
+        await callback.message.answer(
+            f"🆕 <b>Создан новый реальный TON-кошелёк!</b>\n\n"
+            f"💳 <b>Адрес:</b> <code>{res['address']}</code>\n"
+            f"⚙️ <b>Стандарт:</b> {res['version']}\n"
+            f"🌐 <b>Проверка блокчейна:</b> {chain_badge}\n"
+            f"💎 <b>Баланс:</b> {res['balance']} TON\n\n"
+            f"🔑 <b>Сид-фраза ({res['words_count']} слов):</b>\n"
+            f"<tg-spoiler><code>{res['mnemonic']}</code></tg-spoiler>\n\n"
+            f"<i>Фраза зашифрована через AES-256 и сохранена в базе. Вы всегда можете повторно получить её по кнопке «🔑 Сид-фраза (по паролю)».</i>",
+            reply_markup=await main_menu_kb(),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await callback.message.answer(f"❌ Ошибка создания кошелька: {e}")
+
+
+@router.callback_query(F.data == "wallet:reveal")
+async def cb_reveal_wallet(callback: CallbackQuery, state: FSMContext):
+    if not is_whitelisted(callback.from_user.id):
+        return
+    await state.set_state(DevStates.waiting_reveal_password)
+    await callback.message.answer(
+        "🔑 Введите <b>секретный пароль</b> из Railway Variables (<code>SEED_REVEAL_PASSWORD</code> или <code>WALLET_MASTER_PASSWORD</code>):\n"
+        "<i>Ваше сообщение с паролем будет автоматически удалено.</i>",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(DevStates.waiting_reveal_password)
+async def msg_receive_reveal_password(message: Message, state: FSMContext):
+    if not is_whitelisted(message.from_user.id):
+        return
+    pwd = message.text or ""
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    try:
+        res = await wallet_manager.reveal_seed_with_password(pwd)
+        await state.clear()
+        chain_badge = "🟢 Подтверждён в блокчейне TON" if res["chain_verified"] else "🟡 Валиден (ожидает пополнения)"
+        await message.answer(
+            f"🔓 <b>Доступ разрешён. Данные кошелька проверены:</b>\n\n"
+            f"💳 <b>Адрес:</b> <code>{res['address']}</code>\n"
+            f"⚙️ <b>Стандарт:</b> {res['version']}\n"
+            f"🌐 <b>Проверка сети:</b> {chain_badge} (баланс: {res['balance']} TON)\n\n"
+            f"🔑 <b>Сид-фраза:</b>\n"
+            f"<tg-spoiler><code>{res['mnemonic']}</code></tg-spoiler>",
+            reply_markup=await main_menu_kb(),
+            parse_mode="HTML",
+        )
+    except PermissionError as e:
+        await message.answer(f"⛔ {e}\nПопробуйте ввести пароль ещё раз или нажмите /dev для отмены.")
+    except Exception as e:
+        await state.clear()
+        await message.answer(f"❌ Ошибка: {e}", reply_markup=await main_menu_kb())
+
+
 @router.callback_query(F.data == "setup:wallet")
 async def cb_setup_wallet(callback: CallbackQuery, state: FSMContext):
     if not is_whitelisted(callback.from_user.id):
@@ -157,7 +230,7 @@ async def cb_setup_wallet(callback: CallbackQuery, state: FSMContext):
     await state.set_state(DevStates.waiting_seed)
     await callback.message.answer(
         "🔐 Отправьте <b>12 или 24 слова сид-фразы</b> через пробел.\n"
-        "Сообщение будет немедленно удалено из чата, а ключ зашифрован через AES-256.",
+        "Бот проверит реальность фразы и адрес в сети TON, удалит сообщение и зашифрует ключ через AES-256.",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -177,7 +250,7 @@ async def msg_receive_seed(message: Message, state: FSMContext):
         addr = await wallet_manager.save_seed(seed_text, actor=f"tg:{message.from_user.id}")
         await state.clear()
         await message.answer(
-            f"✅ Кошелёк успешно зашифрован и сохранён!\nАдрес: <code>{addr}</code>",
+            f"✅ Кошелёк проверен, зашифрован и сохранён!\nАдрес: <code>{addr}</code>",
             reply_markup=await main_menu_kb(),
             parse_mode="HTML",
         )
