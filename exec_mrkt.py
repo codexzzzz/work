@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 import aiohttp
@@ -15,6 +16,18 @@ class MrktAdapter(MarketAdapter):
         self._bearer_token: str = ""
         self._token_exp: float = 0.0
 
+    def _base_headers(self, token: str = "") -> dict:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Origin": "https://tgmrkt.io",
+            "Referer": "https://tgmrkt.io/",
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        }
+        if token:
+            headers["Authorization"] = token
+        return headers
+
     async def _get_token(self, force_refresh: bool = False) -> str:
         now = time.time()
         if not force_refresh and self._bearer_token and now < self._token_exp:
@@ -30,7 +43,7 @@ class MrktAdapter(MarketAdapter):
             async with session.post(
                 url,
                 json={"data": init_data},
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                headers=self._base_headers(),
                 timeout=10,
             ) as resp:
                 if resp.status >= 400:
@@ -44,19 +57,30 @@ class MrktAdapter(MarketAdapter):
                 self._token_exp = now + 3600
                 return token
 
-    async def _request(self, method: str, path: str, json_body: dict = None, retry_auth: bool = True) -> dict:
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        json_body: dict = None,
+        retry_auth: bool = True,
+        retry_429: bool = True,
+    ) -> dict:
         token = await self._get_token(force_refresh=False)
-        headers = {
-            "Authorization": token,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
         url = f"{settings.MRKT_API_BASE}{path}"
         async with aiohttp.ClientSession() as session:
-            async with session.request(method, url, json=json_body, headers=headers, timeout=10) as resp:
+            async with session.request(
+                method,
+                url,
+                json=json_body,
+                headers=self._base_headers(token),
+                timeout=10,
+            ) as resp:
                 if resp.status == 401 and retry_auth:
                     await self._get_token(force_refresh=True)
-                    return await self._request(method, path, json_body, retry_auth=False)
+                    return await self._request(method, path, json_body, retry_auth=False, retry_429=retry_429)
+                if resp.status == 429 and retry_429:
+                    await asyncio.sleep(1.5)
+                    return await self._request(method, path, json_body, retry_auth=retry_auth, retry_429=False)
                 if resp.status >= 400:
                     text = await resp.text()
                     raise RuntimeError(f"MRKT API {resp.status} ({path}): {text[:200]}")
@@ -65,7 +89,6 @@ class MrktAdapter(MarketAdapter):
     async def buy(self, gift_ref: str, max_price_ton: float, meta: dict) -> ExecutionResult:
         try:
             lot_id = meta.get("market_lot_id") or gift_ref
-            # Проверяем актуальную цену через /gifts/saling
             search_payload = {
                 "collectionNames": [],
                 "modelNames": [],
@@ -122,21 +145,6 @@ class MrktAdapter(MarketAdapter):
     async def get_status(self) -> dict:
         try:
             await self._get_token()
-            data = await self._request(
-                "POST",
-                "/gifts/saling",
-                {
-                    "collectionNames": [],
-                    "modelNames": [],
-                    "backdropNames": [],
-                    "symbolNames": [],
-                    "ordering": "Price",
-                    "lowToHigh": True,
-                    "count": 1,
-                    "cursor": "",
-                },
-            )
-            count = len(data.get("gifts") or [])
-            return {"market": self.market_name, "connected": True, "balance": f"OK (API активен, лотов: {count})"}
+            return {"market": self.market_name, "connected": True, "balance": "OK (Токен активен)"}
         except Exception as e:
             return {"market": self.market_name, "connected": False, "error": str(e)}
