@@ -1,4 +1,7 @@
+import hashlib
+import hmac
 import logging
+import struct
 from typing import Any, Optional, Union
 from tonutils.client import ToncenterClient
 from tonutils.wallet import WalletV4R2, WalletV5R1
@@ -7,6 +10,24 @@ from db import db
 from security import VaultCrypto
 
 logger = logging.getLogger(__name__)
+
+
+def _bip39_to_ton_private_key(words: list[str]) -> bytes:
+    """Вычисляет 32-байтовый приватный ключ Ed25519 по стандарту Trust Wallet (BIP-39 -> SLIP-0010 m/44'/607'/0')."""
+    mnemonic = " ".join(words).encode("utf-8")
+    seed = hashlib.pbkdf2_hmac("sha512", mnemonic, b"mnemonic", 2048)
+
+    # SLIP-0010 master key generation for ed25519
+    I = hmac.new(b"ed25519 seed", seed, hashlib.sha512).digest()
+    key, chain_code = I[:32], I[32:]
+
+    # Hardened path: m/44'/607'/0'
+    for index in (44, 607, 0):
+        data = b"\x00" + key + struct.pack(">I", index | 0x80000000)
+        I = hmac.new(chain_code, data, hashlib.sha512).digest()
+        key, chain_code = I[:32], I[32:]
+
+    return key
 
 
 class WalletManager:
@@ -18,22 +39,17 @@ class WalletManager:
         )
         self._wallet: Optional[Union[WalletV4R2, WalletV5R1]] = None
         self._address_str: Optional[str] = None
-        self._version_label: str = "V4R2 (BIP-39)"
+        self._version_label: str = "V4R2 (Trust Wallet)"
 
     def _derive_wallets(self, words: list[str]) -> tuple[WalletV4R2, WalletV5R1]:
-        """Создаёт кошельки V4R2 и W5 по стандарту BIP-39 (как в Trust Wallet)."""
-        if hasattr(WalletV4R2, "from_bip39_mnemonic"):
-            w_v4, _, _, _ = WalletV4R2.from_bip39_mnemonic(self._client, words)
-            w_w5, _, _, _ = WalletV5R1.from_bip39_mnemonic(self._client, words)
-        else:
-            w_v4, _, _, _ = WalletV4R2.from_mnemonic(self._client, words, is_bip39=True)
-            w_w5, _, _, _ = WalletV5R1.from_mnemonic(self._client, words, is_bip39=True)
+        priv_key = _bip39_to_ton_private_key(words)
+        w_v4 = WalletV4R2.from_private_key(self._client, priv_key)
+        w_w5 = WalletV5R1.from_private_key(self._client, priv_key)
         return w_v4, w_w5
 
     async def _select_active_wallet(self, words: list[str]) -> None:
         w_v4, w_w5 = self._derive_wallets(words)
 
-        # Проверяем баланс на V4R2 и W5, чтобы автоматически выбрать активный в Trust Wallet
         bal_v4 = 0
         bal_w5 = 0
         try:
@@ -47,10 +63,10 @@ class WalletManager:
 
         if bal_w5 > 0 and bal_v4 == 0:
             self._wallet = w_w5
-            self._version_label = "W5 (BIP-39)"
+            self._version_label = "W5 (Trust Wallet)"
         else:
             self._wallet = w_v4
-            self._version_label = "V4R2 (BIP-39)"
+            self._version_label = "V4R2 (Trust Wallet)"
 
         self._address_str = self._wallet.address.to_str(is_bounceable=False)
 
