@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import logging
+import re
 import struct
 from typing import Any, Optional, Union
 from tonutils.client import ToncenterClient
@@ -10,6 +11,13 @@ from db import db
 from security import VaultCrypto
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_mnemonic_words(raw_phrase: str) -> list[str]:
+    """Очищает сид-фразу от нумерации (1. word), лишних пробелов, переносов строк и приводим к нижнему регистру."""
+    cleaned = re.sub(r"\b\d+[\.\)\:\-]?\s*", " ", raw_phrase.lower())
+    words = [w.strip() for w in cleaned.split() if w.strip().isalpha()]
+    return words
 
 
 def _bip39_to_ton_private_key(words: list[str]) -> bytes:
@@ -84,7 +92,7 @@ class WalletManager:
             return False
         try:
             mnemonic_str = self._crypto.decrypt(encrypted_seed)
-            words = mnemonic_str.strip().split()
+            words = _clean_mnemonic_words(mnemonic_str)
             await self._select_active_wallet(words)
             logger.info(f"TON кошелёк загружен [{self._version_label}]: {self._address_str}")
             return True
@@ -93,9 +101,9 @@ class WalletManager:
             return False
 
     async def save_seed(self, mnemonic_phrase: str, actor: str) -> str:
-        words = mnemonic_phrase.strip().split()
+        words = _clean_mnemonic_words(mnemonic_phrase)
         if len(words) not in (12, 24):
-            raise ValueError("Сид-фраза должна содержать 12 или 24 слова.")
+            raise ValueError(f"Распознано слов: {len(words)}. Нужна фраза из 12 или 24 английских слов.")
 
         await self._select_active_wallet(words)
 
